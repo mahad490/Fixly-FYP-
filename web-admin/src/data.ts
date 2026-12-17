@@ -14,7 +14,8 @@ export interface Route {
 
 export type Navigate = (route: Route) => void;
 
-// Admin overview metrics/chart and the departments table are live
+// Admin overview metrics/chart, the departments table, and the
+// complaints/escalations page are live
 // (pages/Admin.tsx, computed from all reports + staff accounts, with
 // department names from staff.ts DEPARTMENTS); only the pages below
 // still use mock data.
@@ -85,22 +86,6 @@ export const merges: Merge[] = [
   { id: 'MRG-309', issue: 'FL-1043 · Pothole', locality: 'Model Town', reportsMerged: 2, severityBefore: 56, severityAfter: 72, when: 'Today, 9:39 AM', status: 'Automatic' },
   { id: 'MRG-305', issue: 'FL-1041 · Pothole', locality: 'Garden Town', reportsMerged: 3, severityBefore: 49, severityAfter: 65, when: 'Today, 9:15 AM', status: 'Automatic' },
   { id: 'MRG-298', issue: 'FL-1039 · Pothole', locality: 'Model Town', reportsMerged: 2, severityBefore: 47, severityAfter: 60, when: 'Yesterday, 5:16 PM', status: 'Automatic' },
-];
-
-export interface Complaint {
-  id: string;
-  subject: string;
-  department: string;
-  age: string;
-  priority: string;
-  status: string;
-}
-
-export const complaints: Complaint[] = [
-  { id: 'CMP-881', subject: 'Repair marked done but pothole remains', department: 'Roads Department', age: '2 days', priority: 'High', status: 'Escalated' },
-  { id: 'CMP-874', subject: 'No update after assignment', department: 'Sanitation', age: '3 days', priority: 'Normal', status: 'Open' },
-  { id: 'CMP-869', subject: 'Wrong locality on report', department: 'Roads Department', age: '4 days', priority: 'Normal', status: 'Open' },
-  { id: 'CMP-860', subject: 'Streetlight still not working', department: 'Street Lighting', age: '5 days', priority: 'High', status: 'Escalated' },
 ];
 
 export interface AuditEntry {

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import type { Navigate } from '../data';
 import {
-  auditLog, complaints, merges, observations, routingRules,
+  auditLog, merges, observations, routingRules,
 } from '../data';
 import { auth, db } from '../firebase';
 import {
@@ -10,7 +10,9 @@ import {
   subscribeStaff, updateStaffAccess,
 } from '../staff';
 import type { StaffRecord, StaffRole } from '../staff';
-import { useAllReports } from '../reports';
+import {
+  escalateReport, shortReportId, statusLabel, useAllReports, useReport,
+} from '../reports';
 import type { LiveReport } from '../reports';
 import Chart from '../components/Chart';
 import DataTable from '../components/DataTable';
@@ -23,13 +25,59 @@ import { EvidencePhoto, Facts, GhostButton, PageHeader, Panel, PrimaryButton, To
 const go = (navigate: Navigate, page: string, id?: string) =>
   navigate({ workspace: 'admin', page, id });
 
+const DAY_MS = 86_400_000;
+
 /** Verified within the last 7 days (history entry, else last update). */
 function verifiedThisWeek(report: LiveReport): boolean {
   if (report.status !== 'verified') return false;
-  const weekAgo = Date.now() - 7 * 86_400_000;
-  const verifiedAt = [...report.history].reverse()
+  const weekAgo = Date.now() - 7 * DAY_MS;
+  const at = verifiedAt(report);
+  return at !== null && at.getTime() >= weekAgo;
+}
+
+/** When a report was verified (history entry, else last update). */
+function verifiedAt(report: LiveReport): Date | null {
+  if (report.status !== 'verified') return null;
+  return [...report.history].reverse()
     .find((h) => h.status === 'verified')?.at ?? report.updatedAt;
-  return verifiedAt !== null && verifiedAt.getTime() >= weekAgo;
+}
+
+/** Whole days since creation; null when createdAt is missing/pending. */
+function ageInDays(report: LiveReport): number | null {
+  if (!report.createdAt) return null;
+  return Math.max(0, Math.floor((Date.now() - report.createdAt.getTime()) / DAY_MS));
+}
+
+function formatAge(report: LiveReport): string {
+  const days = ageInDays(report);
+  if (days === null) return '—';
+  if (days === 0) return 'Today';
+  return days === 1 ? '1 day' : `${days} days`;
+}
+
+/**
+ * Complaint queue membership and priority (admin Complaints page):
+ * - Escalated: status 'reopened' — the citizen/officer sent the repair
+ *   back. Always High priority, listed first.
+ * - Overdue: still open (status != 'verified') and created more than
+ *   3 days ago. Priority is High at 7+ days old, otherwise Normal.
+ */
+function complaintPriority(report: LiveReport): 'High' | 'Normal' {
+  if (report.status === 'reopened') return 'High';
+  return (ageInDays(report) ?? 0) >= 7 ? 'High' : 'Normal';
+}
+
+function isComplaint(report: LiveReport): boolean {
+  if (report.status === 'reopened') return true;
+  const days = ageInDays(report);
+  return report.status !== 'verified' && days !== null && days > 3;
+}
+
+function complaintSubject(report: LiveReport): string {
+  const base = [report.category || 'Report', report.locality]
+    .filter(Boolean).join(' · ');
+  const description = report.description.trim();
+  return description ? `${base} — ${description}` : base;
 }
 
 function sameDay(a: Date, b: Date): boolean {
@@ -688,55 +736,202 @@ export function MergeDetails({ navigate, id }: { navigate: Navigate; id?: string
 }
 
 export function Complaints({ navigate }: { navigate: Navigate }) {
+  // Live from every report (admins may read them all). Definitions:
+  // - Escalations: status 'reopened' (repair sent back); "need action
+  //   today" = reopened within the last 24 hours (history entry, else
+  //   last update).
+  // - Open complaints: status != 'verified'.
+  // - Resolved this week: verified within 7 days; median response is
+  //   the median createdAt -> verified time for those reports.
+  // - Queue: escalated reports plus overdue open reports (created
+  //   more than 3 days ago) — see isComplaint/complaintPriority above.
+  const { data: allReports, error: reportsError } = useAllReports();
+  const [search, setSearch] = useState('');
+  const [priorityFilter, setPriorityFilter] = useState('All priorities');
+  const reports = allReports ?? [];
+  const loading = !allReports && !reportsError;
+  const count = (value: number) => (loading ? '…' : value);
+
+  const escalations = reports.filter((r) => r.status === 'reopened');
+  const needActionToday = escalations.filter((r) => {
+    const reopenedAt = [...r.history].reverse()
+      .find((h) => h.status === 'reopened')?.at ?? r.updatedAt;
+    return reopenedAt !== null && Date.now() - reopenedAt.getTime() <= DAY_MS;
+  }).length;
+  const open = reports.filter((r) => r.status !== 'verified');
+  const openDepartments = new Set(open.map((r) => r.department).filter(Boolean)).size;
+  const resolvedWeek = reports.filter(verifiedThisWeek);
+  const responseDays = resolvedWeek
+    .map((r) => {
+      const at = verifiedAt(r);
+      return at && r.createdAt
+        ? (at.getTime() - r.createdAt.getTime()) / DAY_MS
+        : null;
+    })
+    .filter((d): d is number => d !== null && d >= 0)
+    .sort((a, b) => a - b);
+  const medianResponse = responseDays.length === 0
+    ? null
+    : responseDays.length % 2 === 1
+      ? responseDays[(responseDays.length - 1) / 2]
+      : (responseDays[responseDays.length / 2 - 1]
+        + responseDays[responseDays.length / 2]) / 2;
+
+  const queue = reports
+    .filter(isComplaint)
+    .sort((a, b) => {
+      // Escalated first, then oldest first within each group.
+      const group = (r: LiveReport) => (r.status === 'reopened' ? 0 : 1);
+      if (group(a) !== group(b)) return group(a) - group(b);
+      return (a.createdAt?.getTime() ?? Number.POSITIVE_INFINITY)
+        - (b.createdAt?.getTime() ?? Number.POSITIVE_INFINITY);
+    });
+  const query = search.trim().toLowerCase();
+  const visible = queue.filter((r) => {
+    const matchesSearch = !query
+      || `${shortReportId(r.id)} ${r.id} ${complaintSubject(r)} ${r.department} ${r.citizenName}`
+        .toLowerCase().includes(query);
+    const matchesPriority = priorityFilter === 'All priorities'
+      || complaintPriority(r) === priorityFilter;
+    return matchesSearch && matchesPriority;
+  });
+
   return (
     <>
       <PageHeader title="Complaints & escalations"
         subtitle="Citizen complaints about handling, and overdue cases needing action." />
       <div className="metric-grid three">
-        <MetricCard label="Escalations" value={6} note="3 need action today" icon="alert" strong />
-        <MetricCard label="Open complaints" value={14} note="Across 4 departments" icon="report" />
-        <MetricCard label="Resolved this week" value={9} note="Median response 1.8 days" icon="check" />
+        <MetricCard label="Escalations" value={count(escalations.length)}
+          note={loading ? 'Loading live reports…'
+            : `${needActionToday} need action today (reopened in last 24h)`}
+          icon="alert" strong />
+        <MetricCard label="Open complaints" value={count(open.length)}
+          note={loading ? 'Loading live reports…'
+            : `Across ${openDepartments} department${openDepartments === 1 ? '' : 's'}`}
+          icon="report" />
+        <MetricCard label="Resolved this week" value={count(resolvedWeek.length)}
+          note={loading ? 'Loading live reports…'
+            : medianResponse === null
+              ? 'No verified closures this week'
+              : `Median response ${medianResponse.toFixed(1)} days`}
+          icon="check" />
       </div>
       <Panel title="Complaint queue">
-        <Toolbar placeholder="Search complaints" filterLabel="All priorities" />
-        <DataTable
-          columns={[
-            { header: 'Complaint', render: (c) => <strong>{c.id}</strong> },
-            { header: 'Subject', render: (c) => c.subject },
-            { header: 'Department', render: (c) => c.department },
-            { header: 'Age', render: (c) => c.age },
-            { header: 'Priority', render: (c) => <StatusPill status={c.priority} /> },
-            { header: 'Status', render: (c) => <StatusPill status={c.status} /> },
-          ]}
-          rows={complaints}
-          onRowClick={(c) => go(navigate, 'escalation', c.id)}
-          footer={`${complaints.length} complaints shown`} />
+        <div className="toolbar">
+          <label className="search">
+            <Icon name="search" size={17} />
+            <input type="search" placeholder="Search complaints" aria-label="Search complaints"
+              value={search} onChange={(e) => setSearch(e.target.value)} />
+          </label>
+          <select className="filter-btn" aria-label="Filter by priority"
+            value={priorityFilter}
+            onChange={(e) => setPriorityFilter(e.target.value)}>
+            <option>All priorities</option>
+            <option>High</option>
+            <option>Normal</option>
+          </select>
+        </div>
+        {reportsError && <p className="notice-error" role="alert">{reportsError}</p>}
+        {loading && <p className="muted">Loading live complaints…</p>}
+        {allReports && (
+          <DataTable
+            columns={[
+              { header: 'Complaint', render: (r) => <strong>{shortReportId(r.id)}</strong> },
+              { header: 'Subject', render: (r) => complaintSubject(r) },
+              { header: 'Department', render: (r) => r.department || '—' },
+              { header: 'Age', render: (r) => formatAge(r) },
+              { header: 'Priority', render: (r) => <StatusPill status={complaintPriority(r)} /> },
+              {
+                header: 'Status',
+                render: (r) => (
+                  <StatusPill status={r.status === 'reopened' ? 'Escalated' : 'Open'} />
+                ),
+              },
+            ]}
+            rows={visible}
+            onRowClick={(r) => go(navigate, 'escalation', r.id)}
+            footer={`${visible.length} complaint${visible.length === 1 ? '' : 's'} shown`} />
+        )}
+        {allReports && queue.length === 0 && (
+          <p className="muted">
+            No escalations or overdue complaints — reopened reports and open
+            reports older than 3 days will appear here.
+          </p>
+        )}
+        {allReports && queue.length > 0 && visible.length === 0 && (
+          <p className="muted">No complaints match this search/filter.</p>
+        )}
       </Panel>
     </>
   );
 }
 
 export function EscalationDetail({ navigate, id }: { navigate: Navigate; id?: string }) {
-  const complaint = complaints.find((c) => c.id === id) ?? complaints[0];
+  const { data: report, error } = useReport(id);
+  const [note, setNote] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
   return (
     <>
-      <PageHeader title="Escalation detail" subtitle={`${complaint.id} · ${complaint.subject}`} />
+      <PageHeader title="Escalation detail"
+        subtitle={report
+          ? `${shortReportId(report.id)} · ${complaintSubject(report)}`
+          : 'Live report from Firestore'} />
       <Panel title="Case facts">
-        <Facts rows={[
-          ['Department', complaint.department],
-          ['Age', complaint.age],
-          ['Priority', <StatusPill status={complaint.priority} />],
-          ['Status', <StatusPill status={complaint.status} />],
-        ]} />
-        <form className="form-grid single" onSubmit={(e) => { e.preventDefault(); go(navigate, 'complaints'); }}>
-          <label>Action note
-            <textarea rows={3} placeholder="What should the department do next?" />
-          </label>
+        {error && <p className="notice-error" role="alert">{error}</p>}
+        {report === undefined && !error && <p className="muted">Loading report…</p>}
+        {report === null && !error && (
+          <p className="muted">This report no longer exists.</p>
+        )}
+        {report && (
+          <>
+            <Facts rows={[
+              ['Department', report.department || '—'],
+              ['Age', formatAge(report)],
+              ['Priority', <StatusPill status={complaintPriority(report)} />],
+              ['Status', <StatusPill status={report.status === 'reopened'
+                ? 'Escalated' : statusLabel(report.status)} />],
+              ['Citizen', report.citizenName || '—'],
+              ['Locality', report.locality || '—'],
+            ]} />
+            <form className="form-grid single" onSubmit={async (e) => {
+              e.preventDefault();
+              setSaving(true);
+              setSaveError(null);
+              try {
+                await escalateReport(
+                  report,
+                  auth.currentUser?.displayName
+                    || auth.currentUser?.email
+                    || 'Administrator',
+                  note,
+                );
+                go(navigate, 'complaints');
+              } catch {
+                setSaveError('Could not record the escalation. Please try again.');
+                setSaving(false);
+              }
+            }}>
+              <label>Action note
+                <textarea rows={3} placeholder="What should the department do next?"
+                  value={note} onChange={(e) => setNote(e.target.value)} />
+              </label>
+              {saveError && <p className="notice-error" role="alert">{saveError}</p>}
+              <div className="button-row">
+                <button type="submit" className="btn-primary" disabled={saving}>
+                  {saving ? 'Escalating…' : 'Escalate to department officer'}
+                </button>
+                <GhostButton onClick={() => go(navigate, 'complaints')}>Back to complaints</GhostButton>
+              </div>
+            </form>
+          </>
+        )}
+        {!report && (
           <div className="button-row">
-            <button type="submit" className="btn-primary">Escalate to department officer</button>
             <GhostButton onClick={() => go(navigate, 'complaints')}>Back to complaints</GhostButton>
           </div>
-        </form>
+        )}
       </Panel>
     </>
   );

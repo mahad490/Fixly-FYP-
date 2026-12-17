@@ -483,3 +483,26 @@ export async function rejectReport(
     )),
   });
 }
+
+/**
+ * Record an admin escalation on a report: appends a history entry with
+ * the report's current status (status itself is unchanged) so the
+ * department sees the escalation in the report timeline.
+ */
+export async function escalateReport(
+  report: LiveReport,
+  adminName: string,
+  note: string,
+): Promise<void> {
+  const text = note.trim();
+  await updateDoc(doc(db, 'reports', report.id), {
+    updatedAt: serverTimestamp(),
+    history: arrayUnion(historyEntry(
+      report.status as ReportStatus,
+      adminName,
+      text
+        ? `Escalated to department officer: ${text}`
+        : 'Escalated to department officer',
+    )),
+  });
+}
