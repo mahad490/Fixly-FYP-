@@ -35,6 +35,16 @@ the project owner should check:
 Until the rules here are published, the live project keeps whatever rules
 it already has — do not assume the access model below is enforced yet.
 
+> **Rules changed (security hardening, Dec 2026):** report creation now
+> validates every field (status pinned to `submitted`, category routed to
+> its department, capped strings, in-range GPS, SHA-256 `photoHash`),
+> staff updates are limited to status/assignment/history with a
+> transition allowlist and officer-only assignment, and citizen profiles
+> must use the auth account's email. **These rules must be republished in
+> the fixly-691c0 console** (Firestore → Rules → paste
+> `firebase/firestore.rules` → Publish) before they protect the live
+> project; the mobile/web clients in this repo already comply.
+
 ## Files
 
 | File | Purpose |

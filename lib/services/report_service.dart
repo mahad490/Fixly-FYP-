@@ -400,7 +400,8 @@ class FirebaseReportService implements ReportService {
     try {
       await _reports.doc(id).update({
         'status': value,
-        'updatedAt': Timestamp.fromDate(now),
+        // Rules require updatedAt == request.time on updates.
+        'updatedAt': FieldValue.serverTimestamp(),
         'history': FieldValue.arrayUnion([
           buildHistoryEntry(status: status, by: by, note: note, now: now),
         ]),
