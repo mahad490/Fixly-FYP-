@@ -1,9 +1,6 @@
 import { useEffect, useState } from 'react';
 import { doc, onSnapshot } from 'firebase/firestore';
 import type { Navigate } from '../data';
-import {
-  auditLog, merges, observations, routingRules,
-} from '../data';
 import { auth, db } from '../firebase';
 import {
   DEPARTMENTS, ROLE_LABELS, createStaffAccount, friendlyStaffError,
@@ -17,10 +14,9 @@ import type { LiveReport } from '../reports';
 import Chart from '../components/Chart';
 import DataTable from '../components/DataTable';
 import Icon from '../components/Icon';
-import MapPanel from '../components/MapPanel';
 import MetricCard from '../components/MetricCard';
 import StatusPill from '../components/StatusPill';
-import { EvidencePhoto, Facts, GhostButton, PageHeader, Panel, PrimaryButton, Toolbar } from '../components/ui';
+import { Facts, GhostButton, PageHeader, Panel, PrimaryButton, Toolbar } from '../components/ui';
 
 const go = (navigate: Navigate, page: string, id?: string) =>
   navigate({ workspace: 'admin', page, id });
@@ -129,39 +125,34 @@ export function AdminOverview({ navigate }: { navigate: Navigate }) {
       open: mine.filter((r) => r.status !== 'verified').length,
       inProgress: mine.filter((r) => r.status === 'in_progress').length,
       verifiedWeek: mine.filter(verifiedThisWeek).length,
-      status: 'Active',
     };
   });
   // Live overview metrics, computed from every report (admins may read
   // them all). Definitions:
-  // - Open complaints: not yet citizen-verified.
-  // - AI reviews pending: status 'submitted' — received but not yet
-  //   assigned/reviewed. There is no aiReview field in the model yet;
-  //   when the AI review chunk lands, count from that field instead.
-  // - Automatic merges: duplicates absorbed (mergedCount). Dedup does
-  //   not write mergedCount yet, so this is honestly 0 until it does.
+  // - Open reports: status is not verified.
+  // - Submitted reports: status 'submitted'; not an AI review count.
+  // - Automatic merges: unavailable until dedup history is connected.
   // - Escalated complaints: status 'reopened' (citizen/officer sent the
   //   repair back).
   const reports = allReports ?? [];
   const loading = !allReports && !reportsError;
-  const count = (value: number) => (loading ? '…' : value);
-  const aiReviewsPending = reports.filter((r) => r.status === 'submitted').length;
-  const automaticMerges = reports.reduce((sum, r) => sum + r.mergedCount, 0);
+  const count = (value: number) => (reportsError ? '—' : loading ? '…' : value);
+  const submitted = reports.filter((r) => r.status === 'submitted').length;
   const escalated = reports.filter((r) => r.status === 'reopened').length;
   const adminMetrics = [
     {
-      label: 'Open complaints',
+      label: 'Open reports',
       value: count(reports.filter((r) => r.status !== 'verified').length),
-      note: `Across ${departmentNames.length} departments`,
+      note: reportsError ? 'Live reports unavailable' : loading ? 'Loading live reports…' : 'Not marked verified',
       strong: true,
     },
-    { label: 'AI reviews pending', value: count(aiReviewsPending), note: 'Submitted, awaiting review' },
-    { label: 'Automatic merges', value: count(automaticMerges), note: 'Duplicates absorbed by dedup' },
-    { label: 'Escalations', value: count(escalated), note: 'Reopened after repair' },
+    { label: 'Submitted reports', value: count(submitted), note: reportsError ? 'Live reports unavailable' : 'Status: submitted' },
+    { label: 'Automatic merges', value: '—', note: 'Deduplication not connected' },
+    { label: 'Escalations', value: count(escalated), note: reportsError ? 'Live reports unavailable' : 'Reopened after repair' },
   ];
   const activity = [
-    { icon: 'bolt', title: 'AI reviews pending', note: 'Submitted, awaiting review', count: count(aiReviewsPending), page: 'ai-review' },
-    { icon: 'copy', title: 'Automatic merges', note: 'Duplicates absorbed by dedup', count: count(automaticMerges), page: 'merges' },
+    { icon: 'bolt', title: 'AI reviews pending', note: 'AI review not connected', count: '—', page: 'ai-review' },
+    { icon: 'copy', title: 'Automatic merges', note: 'Deduplication not connected', count: '—', page: 'merges' },
     { icon: 'alert', title: 'Escalated complaints', note: 'Reopened after repair', count: count(escalated), page: 'complaints' },
   ];
   return (
@@ -181,7 +172,7 @@ export function AdminOverview({ navigate }: { navigate: Navigate }) {
             <p className="muted">No reports yet — citizen reports will appear here as they arrive.</p>
           )}
         </Panel>
-        <Panel title="Review and merge activity" subtitle="Review pending items and see automatic merges">
+        <Panel title="Review and merge activity" subtitle="Workflow availability and live escalations">
           <ul className="activity-list">
             {activity.map((a) => (
               <li key={a.page}>
@@ -206,7 +197,6 @@ export function AdminOverview({ navigate }: { navigate: Navigate }) {
               { header: 'Open', render: (d) => d.open },
               { header: 'In progress', render: (d) => d.inProgress },
               { header: 'Verified this week', render: (d) => d.verifiedWeek },
-              { header: 'Status', render: (d) => <StatusPill status={d.status} /> },
             ]}
             rows={departmentActivity}
             onRowClick={() => go(navigate, 'departments')} />
@@ -228,7 +218,7 @@ export function Departments() {
 
   useEffect(() => subscribeStaff(
     (staff) => { setMembers(staff); setStaffError(null); },
-    (error) => setStaffError(friendlyStaffError(error)),
+    (error) => { setMembers(null); setStaffError(friendlyStaffError(error)); },
   ), []);
 
   const reportsLoading = !allReports && !reportsError;
@@ -243,21 +233,20 @@ export function Departments() {
       officers,
       // Open = not yet citizen-verified; verified this week uses the
       // history 'verified' entry, falling back to updatedAt.
-      open: reportsLoading ? '…' : mine.filter((r) => r.status !== 'verified').length,
-      verifiedWeek: reportsLoading ? '…' : mine.filter(verifiedThisWeek).length,
-      status: staffLoading ? '…' : officers.length > 0 ? 'Active' : 'No officer',
+      open: reportsError ? '—' : reportsLoading ? '…' : mine.filter((r) => r.status !== 'verified').length,
+      verifiedWeek: reportsError ? '—' : reportsLoading ? '…' : mine.filter(verifiedThisWeek).length,
+      status: staffError ? 'Unavailable' : staffLoading ? '…' : officers.length > 0 ? 'Officer assigned' : 'No officer',
     };
   });
   const query = search.trim().toLowerCase();
   const visible = rows.filter((d) => !query
     || d.name.toLowerCase().includes(query)
     || d.officers.some((o) => `${o.name} ${o.email}`.toLowerCase().includes(query)));
-  const activeCount = rows.filter((d) => d.status === 'Active').length;
+  const assignedCount = rows.filter((d) => d.status === 'Officer assigned').length;
 
   return (
     <>
-      <PageHeader title="Departments" subtitle="Municipal departments receiving routed Fixly reports."
-        action={<PrimaryButton>Add department</PrimaryButton>} />
+      <PageHeader title="Departments" subtitle="Municipal departments receiving routed Fixly reports." />
       <Panel title="All departments">
         <Toolbar placeholder="Search departments"
           searchValue={search} onSearchChange={setSearch} />
@@ -270,6 +259,7 @@ export function Departments() {
             {
               header: 'Officer',
               render: (d) => {
+                if (staffError) return 'Unavailable';
                 if (staffLoading) return '…';
                 if (d.officers.length === 0) return <span className="muted">Not assigned</span>;
                 const [first, ...rest] = d.officers;
@@ -289,9 +279,9 @@ export function Departments() {
             },
           ]}
           rows={visible}
-          footer={staffLoading
-            ? `${rows.length} departments`
-            : `${activeCount} active departments`} />
+          footer={staffError ? `Staff data unavailable · ${rows.length} departments`
+            : staffLoading ? `${rows.length} departments`
+            : `${assignedCount} departments with an officer assigned`} />
         {visible.length === 0 && (
           <p className="muted">No departments match “{search.trim()}”.</p>
         )}
@@ -597,140 +587,63 @@ export function LocalityRouting() {
   return (
     <>
       <PageHeader title="Locality routing"
-        subtitle="Category and locality decide which department receives a report."
-        action={<PrimaryButton>Add routing rule</PrimaryButton>} />
-      <div className="split-2-1">
-        <Panel title="Routing rules">
-          <DataTable
-            columns={[
-              { header: 'Locality', render: (r) => <strong>{r.locality}</strong> },
-              { header: 'Category', render: (r) => r.category },
-              { header: 'Department', render: (r) => r.department },
-              { header: 'Priority', render: (r) => <StatusPill status={r.priority} /> },
-              { header: 'Status', render: (r) => <StatusPill status={r.status} /> },
-            ]}
-            rows={routingRules} />
-        </Panel>
-        <Panel title="Coverage" subtitle="Lahore localities with active routing">
-          <MapPanel />
-        </Panel>
-      </div>
+        subtitle="Configured locality rules are not available yet." />
+      <Panel title="Routing rules and coverage">
+        <p className="empty-state">
+          Live locality routing rules and coverage data are not connected to this dashboard.
+        </p>
+      </Panel>
     </>
   );
 }
 
 export function AiReviewQueue({ navigate }: { navigate: Navigate }) {
+  void navigate;
   return (
     <>
-      <PageHeader title="AI review"
-        subtitle="Above 45%: automatic department assignment. At 45% or below: two approvals required." />
-      <div className="metric-grid three">
-        <MetricCard label="First review" value={11} note="First decision pending" icon="report" strong />
-        <MetricCard label="Second review" value={7} note="First decision recorded" icon="shield" />
-        <MetricCard label="Auto-assigned today" value={42} note="AI confidence above 45%" icon="bolt" />
-      </div>
+      <PageHeader title="AI review" subtitle="Low-confidence detection review is not connected yet." />
       <Panel title="Observations">
-        <Toolbar placeholder="Search observations" filterLabel="All review stages" />
-        <DataTable
-          columns={[
-            { header: 'Observation', render: (o) => <strong>{o.id}</strong> },
-            { header: 'AI suggestion', render: (o) => o.suggestion },
-            { header: 'Confidence', render: (o) => `${o.confidence}%` },
-            { header: 'Reviews', render: (o) => o.reviews },
-            { header: 'Routing status', render: (o) => <StatusPill status={o.status} /> },
-          ]}
-          rows={observations}
-          onRowClick={(o) => go(navigate, o.stage === 'second' ? 'review-second' : 'review-first', o.id)}
-          footer={`${observations.length} observations shown`} />
+        <p className="empty-state">Observation records and pending counts are unavailable.</p>
       </Panel>
     </>
   );
 }
 
-export function AiReviewDetail({ navigate, id, stage }: {
+export function AiReviewDetail({ navigate, stage }: {
   navigate: Navigate; id?: string; stage: 'first' | 'second';
 }) {
-  const obs = observations.find((o) => o.id === id)
-    ?? observations.find((o) => o.stage === stage) ?? observations[0];
-  const isFirst = stage === 'first';
   return (
     <>
-      <PageHeader title={isFirst ? 'First AI review' : 'Second AI review'}
-        subtitle={`${obs.id} · AI suggests ${obs.suggestion} in ${obs.locality} at ${obs.confidence}% confidence.`} />
-      <div className="split-1-1">
-        <Panel title="Observation evidence">
-          <EvidencePhoto label={`${obs.captured} · ${obs.locality}`} />
-        </Panel>
-        <Panel title="Review decision">
-          <Facts rows={[
-            ['AI suggestion', obs.suggestion],
-            ['Confidence', `${obs.confidence}% (threshold 45%)`],
-            ['Reviews so far', obs.reviews],
-            ['Captured', obs.captured],
-            ['If approved', isFirst ? 'Moves to second review' : 'Assigned to Roads Department, severity score issued'],
-          ]} />
-          <div className="button-row">
-            <PrimaryButton onClick={() => go(navigate, 'ai-review')}>
-              {isFirst ? 'Approve — send to second review' : 'Approve and assign'}
-            </PrimaryButton>
-            <GhostButton onClick={() => go(navigate, 'ai-review')}>Reject observation</GhostButton>
-          </div>
-          <p className="muted">Two independent approvals are required at or below 45% confidence.</p>
-        </Panel>
-      </div>
+      <PageHeader title={stage === 'first' ? 'First AI review' : 'Second AI review'}
+        subtitle="AI review is not connected yet." />
+      <Panel title="Review decision">
+        <p className="empty-state">Observation records are unavailable. No review decision can be saved here.</p>
+        <GhostButton onClick={() => go(navigate, 'ai-review')}>Back to AI review</GhostButton>
+      </Panel>
     </>
   );
 }
 
 export function MergeHistory({ navigate }: { navigate: Navigate }) {
+  void navigate;
   return (
     <>
-      <PageHeader title="Merge history"
-        subtitle="Duplicate reports of the same issue merged into one incident (within 100 m)." />
-      <Panel title="Automatic merges">
-        <Toolbar placeholder="Search merged issues" filterLabel="All merges" />
-        <DataTable
-          columns={[
-            { header: 'Merge', render: (m) => <strong>{m.id}</strong> },
-            { header: 'Issue', render: (m) => m.issue },
-            { header: 'Locality', render: (m) => m.locality },
-            { header: 'Reports merged', render: (m) => m.reportsMerged },
-            { header: 'Severity', render: (m) => `${m.severityBefore} → ${m.severityAfter}/100` },
-            { header: 'When', render: (m) => m.when },
-            { header: 'Status', render: (m) => <StatusPill status={m.status} /> },
-          ]}
-          rows={merges}
-          onRowClick={(m) => go(navigate, 'merge-details', m.id)}
-          footer={`${merges.length} recent merges`} />
+      <PageHeader title="Merge history" subtitle="Duplicate detection is not connected yet." />
+      <Panel title="Merges">
+        <p className="empty-state">Merge records are unavailable.</p>
       </Panel>
     </>
   );
 }
 
-export function MergeDetails({ navigate, id }: { navigate: Navigate; id?: string }) {
-  const merge = merges.find((m) => m.id === id) ?? merges[0];
+export function MergeDetails({ navigate }: { navigate: Navigate; id?: string }) {
   return (
     <>
-      <PageHeader title="Merged issue"
-        subtitle={`${merge.issue} in ${merge.locality} — severity increased after merging.`} />
-      <div className="split-1-1">
-        <Panel title="Evidence">
-          <EvidencePhoto label={`Merged evidence · ${merge.when}`} />
-        </Panel>
-        <Panel title="Merge facts">
-          <Facts rows={[
-            ['Merge ID', merge.id],
-            ['Reports merged', merge.reportsMerged],
-            ['Severity before', `${merge.severityBefore}/100`],
-            ['Severity after', `${merge.severityAfter}/100`],
-            ['Distance rule', 'Same category within 100 m'],
-            ['Status', <StatusPill status={merge.status} />],
-          ]} />
-          <div className="button-row">
-            <GhostButton onClick={() => go(navigate, 'merges')}>Back to merge history</GhostButton>
-          </div>
-        </Panel>
-      </div>
+      <PageHeader title="Merged issue" subtitle="Duplicate detection is not connected yet." />
+      <Panel title="Merge facts">
+        <p className="empty-state">Merge records are unavailable.</p>
+        <GhostButton onClick={() => go(navigate, 'merges')}>Back to merge history</GhostButton>
+      </Panel>
     </>
   );
 }
@@ -740,7 +653,7 @@ export function Complaints({ navigate }: { navigate: Navigate }) {
   // - Escalations: status 'reopened' (repair sent back); "need action
   //   today" = reopened within the last 24 hours (history entry, else
   //   last update).
-  // - Open complaints: status != 'verified'.
+  // - Open reports: status != 'verified'.
   // - Resolved this week: verified within 7 days; median response is
   //   the median createdAt -> verified time for those reports.
   // - Queue: escalated reports plus overdue open reports (created
@@ -750,7 +663,7 @@ export function Complaints({ navigate }: { navigate: Navigate }) {
   const [priorityFilter, setPriorityFilter] = useState('All priorities');
   const reports = allReports ?? [];
   const loading = !allReports && !reportsError;
-  const count = (value: number) => (loading ? '…' : value);
+  const count = (value: number) => (reportsError ? '—' : loading ? '…' : value);
 
   const escalations = reports.filter((r) => r.status === 'reopened');
   const needActionToday = escalations.filter((r) => {
@@ -802,17 +715,17 @@ export function Complaints({ navigate }: { navigate: Navigate }) {
         subtitle="Citizen complaints about handling, and overdue cases needing action." />
       <div className="metric-grid three">
         <MetricCard label="Escalations" value={count(escalations.length)}
-          note={loading ? 'Loading live reports…'
+          note={reportsError ? 'Live reports unavailable' : loading ? 'Loading live reports…'
             : `${needActionToday} need action today (reopened in last 24h)`}
           icon="alert" strong />
-        <MetricCard label="Open complaints" value={count(open.length)}
-          note={loading ? 'Loading live reports…'
+        <MetricCard label="Open reports" value={count(open.length)}
+          note={reportsError ? 'Live reports unavailable' : loading ? 'Loading live reports…'
             : `Across ${openDepartments} department${openDepartments === 1 ? '' : 's'}`}
           icon="report" />
         <MetricCard label="Resolved this week" value={count(resolvedWeek.length)}
-          note={loading ? 'Loading live reports…'
+          note={reportsError ? 'Live reports unavailable' : loading ? 'Loading live reports…'
             : medianResponse === null
-              ? 'No verified closures this week'
+              ? 'No valid verified closure dates this week'
               : `Median response ${medianResponse.toFixed(1)} days`}
           icon="check" />
       </div>
@@ -939,14 +852,39 @@ export function EscalationDetail({ navigate, id }: { navigate: Navigate; id?: st
 
 export function Analytics() {
   const { data: allReports, error: reportsError } = useAllReports();
+  const reports = allReports ?? [];
+  const loading = !allReports && !reportsError;
+  const now = Date.now();
+  const weeklyReports = reports.filter((r) => r.createdAt !== null
+    && r.createdAt.getTime() >= now - 7 * DAY_MS
+    && r.createdAt.getTime() <= now).length;
+  const verifiedCount = reports.filter((r) => r.status === 'verified').length;
+  const resolutionDays = reports.map((r) => {
+    const at = verifiedAt(r);
+    if (!at || !r.createdAt) return null;
+    const days = (at.getTime() - r.createdAt.getTime()) / DAY_MS;
+    return days >= 0 ? days : null;
+  }).filter((days): days is number => days !== null).sort((a, b) => a - b);
+  const mid = Math.floor(resolutionDays.length / 2);
+  const median = resolutionDays.length === 0 ? null
+    : resolutionDays.length % 2 === 1 ? resolutionDays[mid]
+      : (resolutionDays[mid - 1] + resolutionDays[mid]) / 2;
+  const metric = (value: string | number) => reportsError ? '—' : loading ? '…' : value;
+  const note = (value: string) => reportsError ? 'Live reports unavailable'
+    : loading ? 'Loading live reports…' : value;
   return (
     <>
       <PageHeader title="Analytics" subtitle="System-wide reporting, review, and resolution trends." />
       <div className="metric-grid">
-        <MetricCard label="Reports this week" value={398} note="Up 12% on last week" icon="report" strong />
-        <MetricCard label="Auto-assignment rate" value="81%" note="Confidence above 45%" icon="bolt" />
-        <MetricCard label="Duplicate merges" value={37} note="Same issue within 100 m" icon="copy" />
-        <MetricCard label="Median resolution" value="3.2 days" note="Report to verified closure" icon="clock" />
+        <MetricCard label="Reports last 7 days" value={metric(weeklyReports)}
+          note={note('Reports with creation dates in the last 7 days')} icon="report" strong />
+        <MetricCard label="Verification rate" value={metric(reports.length === 0 ? '—'
+          : `${Math.round(verifiedCount / reports.length * 100)}%`)}
+          note={note(reports.length === 0 ? 'No reports yet'
+            : `${verifiedCount} of ${reports.length} marked verified`)} icon="bolt" />
+        <MetricCard label="Duplicate merges" value="—" note="Deduplication not connected" icon="copy" />
+        <MetricCard label="Median resolution" value={metric(median === null ? '—' : `${median.toFixed(1)} days`)}
+          note={note(median === null ? 'No valid verified closure dates' : 'Report to verified closure')} icon="clock" />
       </div>
       <div className="split-2-1">
         <Panel title="Reports received" subtitle="Daily volume across all departments, last 7 days">
@@ -957,7 +895,7 @@ export function Analytics() {
             <p className="muted">No reports yet — citizen reports will appear here as they arrive.</p>
           )}
         </Panel>
-        <Panel title="By department" subtitle="Open complaints share">
+        <Panel title="By department" subtitle="Open report counts by department">
           {reportsError && <p className="notice-error" role="alert">{reportsError}</p>}
           {!allReports && !reportsError && <p className="muted">Loading live reports…</p>}
           {allReports && (() => {
@@ -993,18 +931,9 @@ export function Analytics() {
 export function AuditLog() {
   return (
     <>
-      <PageHeader title="Audit log" subtitle="Every automated and manual action, in order." />
+      <PageHeader title="Audit log" subtitle="Audit logging is not connected yet." />
       <Panel title="Recent activity">
-        <Toolbar placeholder="Search audit log" filterLabel="All actors" />
-        <DataTable
-          columns={[
-            { header: 'When', render: (a) => a.when },
-            { header: 'Actor', render: (a) => <strong>{a.actor}</strong> },
-            { header: 'Action', render: (a) => a.action },
-            { header: 'Target', render: (a) => a.target },
-          ]}
-          rows={auditLog}
-          footer={`${auditLog.length} entries shown`} />
+        <p className="empty-state">Audit records are unavailable.</p>
       </Panel>
     </>
   );
